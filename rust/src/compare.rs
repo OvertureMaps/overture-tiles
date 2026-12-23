@@ -59,7 +59,7 @@ pub fn compare(a: &Path, b: &Path, max_report: usize) -> Result<Summary> {
         .map(|&((ea, eb), (tile, count))| {
             let da = ra.tile_bytes(&ra.entries[ea as usize]);
             let db = rb.tile_bytes(&rb.entries[eb as usize]);
-            let same = da == db || maybe_gunzip(da).ok() == maybe_gunzip(db).ok();
+            let same = da == db || matches!((maybe_gunzip(da), maybe_gunzip(db)), (Ok(a), Ok(b)) if a == b);
             (tile, count, same)
         })
         .collect();
@@ -129,7 +129,8 @@ pub fn compare(a: &Path, b: &Path, max_report: usize) -> Result<Summary> {
 
 fn fmt_value(v: &Value) -> String {
     let s = format!("{v:?}");
-    if s.len() > 80 { format!("{}…({} chars)", &s[..80], s.len()) } else { s }
+    let n = s.chars().count();
+    if n > 80 { format!("{}…({n} chars)", s.chars().take(80).collect::<String>()) } else { s }
 }
 
 pub fn describe_difference(ra: &Reader, ea: &Entry, rb: &Reader, eb: &Entry) -> String {
@@ -236,8 +237,9 @@ pub fn dump(path: &Path, z: u8, x: u32, y: u32, full: bool) -> Result<()> {
     Ok(())
 }
 
-/// Decodes geometry commands into rings/lines of absolute coordinates.
-fn decode_parts(cmds: &[u32]) -> Vec<Vec<(i32, i32)>> {
+/// The parts of an MVT geometry, sorted, with polygon rings rotated to start at their smallest vertex so a ring
+/// that only starts elsewhere compares equal. Line parts keep their vertex order.
+fn decode_parts(cmds: &[u32], polygon: bool) -> Vec<Vec<(i32, i32)>> {
     let mut parts = Vec::new();
     let mut cur: Vec<(i32, i32)> = Vec::new();
     let (mut x, mut y) = (0i32, 0i32);
@@ -270,8 +272,7 @@ fn decode_parts(cmds: &[u32]) -> Vec<Vec<(i32, i32)>> {
     if !cur.is_empty() {
         parts.push(cur);
     }
-    for p in parts.iter_mut() {
-        // rotate each ring to start at its smallest vertex
+    for p in parts.iter_mut().filter(|_| polygon) {
         if let Some(min) = p.iter().enumerate().min_by_key(|(_, v)| **v).map(|(k, _)| k) {
             p.rotate_left(min);
         }
@@ -298,10 +299,32 @@ fn same_shapes(ra: &Reader, ea: &Entry, rb: &Reader, eb: &Entry) -> bool {
             if fa.id != fb.id || fa.tags != fb.tags || fa.geom_type != fb.geom_type {
                 return false;
             }
-            if fa.geometry != fb.geometry && decode_parts(&fa.geometry) != decode_parts(&fb.geometry) {
+            if fa.geometry != fb.geometry
+                && decode_parts(&fa.geometry, fa.geom_type == 3) != decode_parts(&fb.geometry, fb.geom_type == 3)
+            {
                 return false;
             }
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_values_are_cut_on_a_char_boundary() {
+        let s = fmt_value(&Value::Str("é".repeat(100)));
+        assert_eq!(s, format!("Str(\"{}…(107 chars)", "é".repeat(75)));
+    }
+
+    #[test]
+    fn only_polygon_rings_are_rotated() {
+        // MoveTo(0,0) LineTo(1,0) LineTo(1,1) against the same vertices starting at (1,0)
+        let a = [9, 0, 0, 18, 2, 0, 0, 2];
+        let b = [9, 2, 0, 18, 0, 2, 1, 1];
+        assert_eq!(decode_parts(&a, true), decode_parts(&b, true));
+        assert_ne!(decode_parts(&a, false), decode_parts(&b, false));
+    }
 }

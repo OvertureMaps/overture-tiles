@@ -111,11 +111,14 @@ impl Bounds {
     }
 
     /// Whether a row group whose bbox column statistics are `stats` (min xmin, min ymin, max xmax, max ymax) may
-    /// hold a feature that passes [`Bounds::record_passes`]. Unknown statistics may.
+    /// hold a feature that passes [`Bounds::record_passes`] or [`Bounds::record_passes_f32`]. Unknown statistics
+    /// may.
     pub fn row_group_may_pass(&self, stats: Option<[f64; 4]>) -> bool {
         let (Some(s), false) = (stats, self.is_world()) else { return true };
-        let b = self.lat_lon();
-        !(s[2] < b[0] || s[0] > b[2] || s[3] < b[1] || s[1] > b[3])
+        // FLOAT columns are compared with the bounds cast to float, which can round outwards
+        let b = self.lat_lon().map(|x| (x, x as f32 as f64));
+        let (lo, hi) = (|i: usize| b[i].0.min(b[i].1), |i: usize| b[i].0.max(b[i].1));
+        !(s[2] < lo(0) || s[0] > hi(2) || s[3] < lo(1) || s[1] > hi(3))
     }
 
     /// The covering bbox filter on one feature's bbox column values (xmin, ymin, xmax, ymax), compared the way
@@ -299,6 +302,11 @@ mod tests {
         assert!(b.row_group_may_pass(None));
         assert!(b.row_group_may_pass(Some([-1.0, -1.0, 0.0, 0.0])));
         assert!(!b.row_group_may_pass(Some([-1.0, -1.0, -0.5, 0.0])));
+        // a float xmax equal to the min longitude cast to float passes the record filter, so its row group stays
+        let b = Bounds::parse("0.7,0,1,1").unwrap();
+        let x = 0.7f32;
+        assert!((x as f64) < 0.7 && b.record_passes_f32([Some(-1.0), Some(0.0), Some(x), Some(0.5)]));
+        assert!(b.row_group_may_pass(Some([-1.0, 0.0, x as f64, 0.5])));
     }
 
     #[test]

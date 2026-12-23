@@ -1266,13 +1266,14 @@ impl<'a> EncodeCtx<'a> {
         &self.attr_arenas[f.task as usize][block]
     }
 
-    /// Identifies a tile's content: the same features with the same geometry encode to the same bytes. `recs` is
-    /// the tile's records from [`order_tile`].
-    fn signature(&self, recs: &[(u128, u64)]) -> u128 {
+    /// Identifies a tile's content: the same features with the same geometry and attribute block encode to the same
+    /// bytes. `recs` is the tile's records at zoom `z` from [`order_tile`].
+    fn signature(&self, recs: &[(u128, u64)], z: u8) -> u128 {
         let mut h = Xxh3::new();
         for &(order, geom_ref) in recs {
             let f = &self.features[order as u32 as usize];
             h.update(&(self.task_bases[f.task as usize] + f.row as u64).to_le_bytes());
+            h.update(&[(z >= f.attr_minzoom) as u8]);
             match geom_ref {
                 FILL_REF => h.update(&[0xff]),
                 EMPTY_REF => h.update(&[0xfe]),
@@ -1374,7 +1375,7 @@ fn encode_partition<'a>(
                     lz[l].1 = lz[l].1.max(z);
                 }
             }
-            let sig = ctx.signature(tile_recs);
+            let sig = ctx.signature(tile_recs, z);
             if local.contains_key(&sig) || written.contains_key(&sig) {
                 out.push(TileOut::Dup(tile, sig));
             } else {
@@ -1399,36 +1400,42 @@ fn encode_partition<'a>(
     std::thread::scope(|scope| -> Result<u64> {
         let progress = &progress;
         let handle = scope.spawn(move || -> Result<u64> {
-            let mut raw_bytes = 0u64;
-            let mut pending: std::collections::BTreeMap<usize, (Vec<TileOut>, u64)> = Default::default();
-            let mut want = 0usize;
-            for (i, out, raw) in rx {
-                pending.insert(i, (out, raw));
-                while let Some((out, raw)) = pending.remove(&want) {
-                    raw_bytes += raw;
-                    for t in out {
-                        match t {
-                            TileOut::New(tile, sig, bytes) => {
-                                let existing = written.get(&sig).map(|e| *e);
-                                if let Some((off, len)) = existing {
+            let result = (|| -> Result<u64> {
+                let mut raw_bytes = 0u64;
+                let mut pending: std::collections::BTreeMap<usize, (Vec<TileOut>, u64)> = Default::default();
+                let mut want = 0usize;
+                for (i, out, raw) in rx {
+                    pending.insert(i, (out, raw));
+                    while let Some((out, raw)) = pending.remove(&want) {
+                        raw_bytes += raw;
+                        for t in out {
+                            match t {
+                                TileOut::New(tile, sig, bytes) => {
+                                    let existing = written.get(&sig).map(|e| *e);
+                                    if let Some((off, len)) = existing {
+                                        writer.write_dup(tile, off, len)?;
+                                    } else {
+                                        let off = writer.write_new(tile, &bytes)?;
+                                        written.insert(sig, (off, bytes.len() as u32));
+                                    }
+                                }
+                                TileOut::Dup(tile, sig) => {
+                                    let (off, len) = *written.get(&sig).context("missing deduplicated tile")?;
                                     writer.write_dup(tile, off, len)?;
-                                } else {
-                                    let off = writer.write_new(tile, &bytes)?;
-                                    written.insert(sig, (off, bytes.len() as u32));
                                 }
                             }
-                            TileOut::Dup(tile, sig) => {
-                                let (off, len) = *written.get(&sig).context("missing deduplicated tile")?;
-                                writer.write_dup(tile, off, len)?;
-                            }
                         }
+                        want += 1;
+                        *progress.0.lock().unwrap() = want;
+                        progress.1.notify_all();
                     }
-                    want += 1;
-                    *progress.0.lock().unwrap() = want;
-                    progress.1.notify_all();
                 }
-            }
-            Ok(raw_bytes)
+                Ok(raw_bytes)
+            })();
+            // release encoders waiting on the window, so a write error ends the build instead of hanging it
+            *progress.0.lock().unwrap() = usize::MAX;
+            progress.1.notify_all();
+            result
         });
         rayon::scope(|rs| {
             for _ in 0..rayon::current_num_threads() {
@@ -1445,7 +1452,7 @@ fn encode_partition<'a>(
                         }
                         {
                             let mut done = progress.0.lock().unwrap();
-                            while i >= *done + WINDOW {
+                            while i >= done.saturating_add(WINDOW) {
                                 done = progress.1.wait(done).unwrap();
                             }
                         }
