@@ -1,0 +1,990 @@
+Speeds up GEOS 3.15.0's polygon repair without changing its results:
+
+- IndexedPointInAreaLocator answers its first 8 queries by scanning the segments instead of building its
+  interval index, which costs O(n log n). Most locators made while building polygons are queried once or
+  twice. The location is the same: segments that don't span the query point's y don't change the ray
+  crossing count.
+- buffer's PolygonBuilder::add makes a shell's locator when a hole is first tested against it, and none
+  when it has no free holes to place. BufferBuilder calls it once per subgraph with every shell built so
+  far, so the buffer of a polygon with thousands of parts spent most of its time allocating and freeing
+  locators that were never asked anything.
+- BufferBuilder::buildSubgraphs keeps the subgraphs it has built in bands of y, and a BufferSubgraph with
+  many edges keeps those in bands too, each band in the original order. SubgraphDepthLocater looks only at
+  the band of its ray, which holds every subgraph and edge the ray can reach, so it finds the same segments
+  in the same order without comparing each new subgraph with all the earlier ones.
+- HotPixelIndex keeps its hot pixels in a hash table by coordinate and, for the pixels near a segment, in a
+  grid it makes once they are all added, instead of a KD-tree that every lookup walked from the root. A
+  lookup finds the same pixel and a segment query visits the same pixels. It visits them in another order,
+  which changes nothing: a visit only reads and marks its own pixel, and the nodes it adds are sorted before
+  they are used.
+- HotPixelIndex shuffles points with a fixed-seed minstd_rand instead of seeding a Mersenne Twister from
+  std::random_device on every call. The order doesn't matter to snapping: points that share a pixel round to
+  the same coordinate, and a pixel added twice is a node whichever point came first.
+- SnapRoundingNoder::snapVertexNode looks up the pixel at the vertex rather than querying every pixel around
+  it: only a node pixel at exactly the vertex adds a node.
+- KdTree::queryNode keeps its traversal stack in a local array rather than a std::stack, whose deque
+  allocates on every query. The traversal order is the same. Snap-rounding no longer uses the KD-tree, so
+  this only serves GEOS's other uses of it.
+- TemplateSTRtree::queryPairs skips branches whose leaves all come before the query leaf. It only visits leaves
+  after the query leaf, so it visits the same pairs in the same order. MCIndexNoder finds intersecting monotone
+  chains this way when noding.
+- java_math_round compares val - floor(val) with one half instead of calling modf, and is inline. The
+  difference is exact wherever it is near one half, so it rounds the same way, and a zero keeps its sign.
+- Geometries made with the default GeometryFactory don't count their references to it. It lives as long as
+  the program, every thread shares it, and its count's cache line moved between cores for each geometry
+  made or freed.
+
+diff --git a/include/geos/algorithm/locate/IndexedPointInAreaLocator.h b/include/geos/algorithm/locate/IndexedPointInAreaLocator.h
+index ac327fe..b339421 100644
+--- a/include/geos/algorithm/locate/IndexedPointInAreaLocator.h
++++ b/include/geos/algorithm/locate/IndexedPointInAreaLocator.h
+@@ -101,9 +101,12 @@ private:
+ 
+     const geom::Geometry& areaGeom;
+     std::unique_ptr<IntervalIndexedGeometry> index;
++    std::size_t directQueries = 0;
+ 
+     void buildIndex(const geom::Geometry& g);
+ 
++    geom::Location locateDirect(const geom::CoordinateXY& p) const;
++
+     // Declare type as noncopyable
+     IndexedPointInAreaLocator(const IndexedPointInAreaLocator& other) = delete;
+     IndexedPointInAreaLocator& operator=(const IndexedPointInAreaLocator& rhs) = delete;
+diff --git a/include/geos/geom/GeometryFactory.h b/include/geos/geom/GeometryFactory.h
+index 73fcb59..d85313d 100644
+--- a/include/geos/geom/GeometryFactory.h
++++ b/include/geos/geom/GeometryFactory.h
+@@ -559,6 +559,9 @@ private:
+ 
+     mutable std::atomic<int> _refCount;
+     bool _autoDestroy;
++    /// The default instance lives as long as the program, so its geometries don't count their references:
++    /// every thread shares it, and the count's cache line would move between cores on each one made or freed.
++    bool _uncounted = false;
+ 
+     friend class Geometry;
+ 
+diff --git a/include/geos/index/strtree/TemplateSTRtree.h b/include/geos/index/strtree/TemplateSTRtree.h
+index 381aeee..900b6b2 100644
+--- a/include/geos/index/strtree/TemplateSTRtree.h
++++ b/include/geos/index/strtree/TemplateSTRtree.h
+@@ -305,8 +305,24 @@ public:
+             return;
+         }
+ 
++        // The last leaf below each branch node. Leaves come first in nodes and every branch comes after its
++        // children, so one pass finds them. A leaf's search only visits leaves after it, so it can skip branches
++        // whose leaves all come before it: the same pairs are visited, in the same order.
++        std::vector<const Node*> lastLeaf(nodes.size() - numItems);
++        const Node* firstBranch = &nodes[numItems];
++        for (std::size_t i = numItems; i < nodes.size(); i++) {
++            const Node* last = nullptr;
++            for (auto* child = nodes[i].beginChildren(); child < nodes[i].endChildren(); ++child) {
++                const Node* leaf = child->isLeaf() ? child : lastLeaf[static_cast<std::size_t>(child - firstBranch)];
++                if (last == nullptr || leaf > last) {
++                    last = leaf;
++                }
++            }
++            lastLeaf[i - numItems] = last;
++        }
++
+         for (std::size_t i = 0; i < numItems; i++) {
+-            queryPairs(nodes[i], *root, visitor);
++            queryPairs(nodes[i], *root, visitor, lastLeaf.data(), firstBranch);
+         }
+     }
+ 
+@@ -620,7 +636,9 @@ protected:
+     template<typename Visitor>
+     bool queryPairs(const Node& queryNode,
+                     const Node& searchNode,
+-                    Visitor&& visitor) {
++                    Visitor&& visitor,
++                    const Node* const* lastLeaf,
++                    const Node* firstBranch) {
+ 
+         assert(!searchNode.isLeaf());
+ 
+@@ -634,8 +652,8 @@ protected:
+                     }
+                 }
+             } else {
+-                if (child->boundsIntersect(queryNode.getBounds())) {
+-                    if (!queryPairs(queryNode, *child, visitor)) {
++                if (lastLeaf[child - firstBranch] > &queryNode && child->boundsIntersect(queryNode.getBounds())) {
++                    if (!queryPairs(queryNode, *child, visitor, lastLeaf, firstBranch)) {
+                         return false; // abort query
+                     }
+                 }
+diff --git a/include/geos/noding/snapround/HotPixelIndex.h b/include/geos/noding/snapround/HotPixelIndex.h
+index 690b5f9..d2c769a 100644
+--- a/include/geos/noding/snapround/HotPixelIndex.h
++++ b/include/geos/noding/snapround/HotPixelIndex.h
+@@ -27,6 +27,9 @@
+ #include <geos/util.h>
+ 
+ #include <array>
++#include <cstddef>
++#include <deque>
++#include <vector>
+ #include <map>
+ #include <memory>
+ 
+@@ -64,9 +67,39 @@ private:
+     /* members */
+     const geom::PrecisionModel* pm;
+     double scaleFactor;
+-    std::unique_ptr<geos::index::kdtree::KdTree> index;
+     std::deque<HotPixel> hotPixelQue;
+ 
++    // The hot pixels by coordinate, in a hash table with open addressing whose size is a power of two.
++    // A KD-tree held them before: finding a pixel and visiting those near a segment each walked it from
++    // the root, and that took a quarter of the time of a precision reduction.
++    std::vector<HotPixel*> table;
++
++    // A grid over the hot pixels for segment queries, made at the first query after pixels were added:
++    // gridPixels holds the pixels cell by cell, and gridStart where each cell's pixels start in it.
++    std::vector<HotPixel*> gridPixels;
++    std::vector<std::size_t> gridStart;
++    std::size_t gridNx = 0;
++    std::size_t gridNy = 0;
++    double gridMinX = 0.0;
++    double gridMinY = 0.0;
++    double gridCellsPerX = 0.0;
++    double gridCellsPerY = 0.0;
++    bool gridReady = false;
++
++    static std::size_t hashOf(double x, double y);
++    void insertInTable(HotPixel* hp);
++    void buildGrid();
++
++    /// The cell of ordinate v along one axis of the grid. Never decreases as v grows, so the cells of an
++    /// interval's ends hold between them the cell of every value in the interval.
++    static std::size_t cellOf(double v, double min, double cellsPer, std::size_t n) {
++        const double c = (v - min) * cellsPer;
++        if (!(c > 0.0)) {
++            return 0;
++        }
++        return c >= static_cast<double>(n) ? n - 1 : static_cast<std::size_t>(c);
++    }
++
+     /* methods */
+     template<typename CoordType>
+     geom::CoordinateXYZM round(const CoordType& pt) {
+@@ -75,13 +108,20 @@ private:
+         return p2;
+     }
+ 
+-    HotPixel* find(const geom::Coordinate& pixelPt);
++    HotPixel* find(const geom::CoordinateXY& pixelPt);
+ 
+ public:
+ 
+     HotPixelIndex(const geom::PrecisionModel* p_pm);
+     HotPixel* addRounded(const geom::CoordinateXYZM& pt);
+ 
++    /**
++    * The hot pixel at a rounded point, or nullptr if there is none.
++    */
++    HotPixel* findRounded(const geom::CoordinateXY& pixelPt) {
++        return find(pixelPt);
++    }
++
+     template<typename CoordType>
+     HotPixel* add(const CoordType& p) {
+         static_assert(std::is_base_of<geom::CoordinateXY, CoordType>(), "Only valid for Coordinate types");
+@@ -100,8 +140,33 @@ public:
+     * The visitor must determine whether each hot pixel actually intersects
+     * the segment.
+     */
+-    void query(const geom::CoordinateXY& p0, const geom::CoordinateXY& p1,
+-               index::kdtree::KdNodeVisitor& visitor);
++    template<typename Visitor>
++    void query(const geom::CoordinateXY& p0, const geom::CoordinateXY& p1, Visitor&& visitor) {
++        geom::Envelope queryEnv(p0, p1);
++        queryEnv.expandBy(1.0 / scaleFactor);
++        if (!gridReady) {
++            buildGrid();
++        }
++        if (gridPixels.empty()) {
++            return;
++        }
++        // The pixels in the envelope are in the cells between those of its corners. They are visited in
++        // another order than the KD-tree visited them, which changes nothing: a visit only reads and marks
++        // its own pixel, and the nodes it adds to the segment string are sorted before they are used.
++        const std::size_t x0 = cellOf(queryEnv.getMinX(), gridMinX, gridCellsPerX, gridNx);
++        const std::size_t x1 = cellOf(queryEnv.getMaxX(), gridMinX, gridCellsPerX, gridNx);
++        const std::size_t y0 = cellOf(queryEnv.getMinY(), gridMinY, gridCellsPerY, gridNy);
++        const std::size_t y1 = cellOf(queryEnv.getMaxY(), gridMinY, gridCellsPerY, gridNy);
++        for (std::size_t y = y0; y <= y1; y++) {
++            const std::size_t row = y * gridNx;
++            for (std::size_t i = gridStart[row + x0], end = gridStart[row + x1 + 1]; i < end; i++) {
++                HotPixel* hp = gridPixels[i];
++                if (queryEnv.contains(hp->getCoordinate())) {
++                    visitor(hp);
++                }
++            }
++        }
++    }
+ 
+ };
+ 
+diff --git a/include/geos/operation/buffer/BufferSubgraph.h b/include/geos/operation/buffer/BufferSubgraph.h
+index 8467165..53203ee 100644
+--- a/include/geos/operation/buffer/BufferSubgraph.h
++++ b/include/geos/operation/buffer/BufferSubgraph.h
+@@ -69,6 +69,15 @@ private:
+ 
+     geom::Envelope* env;
+ 
++    /// The forward directed edges whose edge envelope reaches each band of y, in the order of dirEdgeList.
++    /// Built on the first call of getDirectedEdgesAtY.
++    std::vector<std::vector<geomgraph::DirectedEdge*>> edgeBands;
++    double edgeBandMinY;
++    double edgeBandsPerY;
++    bool edgeBandsBuilt;
++
++    std::size_t edgeBandOf(double y) const;
++
+     /** \brief
+      * Adds all nodes and edges reachable from this node to the subgraph.
+      *
+@@ -112,6 +121,15 @@ public:
+ 
+     std::vector<geomgraph::DirectedEdge*>* getDirectedEdges();
+ 
++    /** \brief
++     * The directed edges a horizontal ray at y can cross: every forward directed edge whose edge envelope
++     * spans y, in the order of getDirectedEdges(), and possibly others.
++     *
++     * A subgraph with many edges keeps them in bands of y, so that finding the edges a ray stabs
++     * doesn't look at all of them.
++     */
++    std::vector<geomgraph::DirectedEdge*>* getDirectedEdgesAtY(double y);
++
+     std::vector<geomgraph::Node*>* getNodes();
+ 
+     /** \brief
+diff --git a/include/geos/util/math.h b/include/geos/util/math.h
+index 8c6acb5..f169162 100644
+--- a/include/geos/util/math.h
++++ b/include/geos/util/math.h
+@@ -15,14 +15,26 @@
+ 
+ #pragma once
+ 
++#include <cmath>
++
+ namespace geos {
+ namespace util {
+ 
+ /// Symmetric Rounding Algorithm
+ double sym_round(double val);
+ 
+-/// Asymmetric Rounding Algorithm
+-double java_math_round(double val);
++/// Asymmetric Rounding Algorithm  - equivalent to Java Math.round()
++///
++/// Rounds half up without calling modf: val - floor(val) is exact wherever it is near one half, so
++/// comparing it with 0.5 picks the same neighbour as taking cases on the fraction did. A zero result keeps
++/// the sign of val, as it did. Inline, because it runs for every ordinate that is made precise.
++inline double
++java_math_round(double val)
++{
++    const double down = std::floor(val);
++    const double r = (val - down >= 0.5) ? down + 1.0 : down;
++    return r == 0.0 ? std::copysign(0.0, val) : r;
++}
+ 
+ /// Equivalent to Java Math.rint()
+ double rint_vc(double val);
+diff --git a/src/algorithm/locate/IndexedPointInAreaLocator.cpp b/src/algorithm/locate/IndexedPointInAreaLocator.cpp
+index 45b135d..d4ba52c 100644
+--- a/src/algorithm/locate/IndexedPointInAreaLocator.cpp
++++ b/src/algorithm/locate/IndexedPointInAreaLocator.cpp
+@@ -102,10 +102,36 @@ IndexedPointInAreaLocator::IndexedPointInAreaLocator(const geom::Geometry& g)
+     util::ensureNoCurvedComponents(g);
+ }
+ 
++geom::Location
++IndexedPointInAreaLocator::locateDirect(const geom::CoordinateXY& p) const
++{
++    // The segments IntervalIndexedGeometry::init indexes. Those the index would skip don't cross p.y, so they
++    // don't change the counter and the location is the same.
++    algorithm::RayCrossingCounter rcc(p);
++    geom::LineString::ConstVect lines;
++    geom::util::LinearComponentExtracter::getLines(areaGeom, lines);
++    for(const geom::LineString* line : lines) {
++        if (! line->isClosed())
++          continue;
++        const geom::CoordinateSequence* pts = line->getCoordinatesRO();
++        for(std::size_t i = 1, ni = pts->size(); i < ni; i++) {
++            rcc.countSegment(pts->getAt<CoordinateXY>(i-1), pts->getAt<CoordinateXY>(i));
++        }
++    }
++    return rcc.getLocation();
++}
++
+ geom::Location
+ IndexedPointInAreaLocator::locate(const geom::CoordinateXY* /*const*/ p)
+ {
+     if (index == nullptr) {
++        // Building the index costs O(n log n) and a query without it O(n), and many locators are only queried
++        // once or twice, so scan the segments for the first few queries.
++        constexpr std::size_t MAX_DIRECT_QUERIES = 8;
++        if (directQueries < MAX_DIRECT_QUERIES) {
++            directQueries++;
++            return locateDirect(*p);
++        }
+         buildIndex(areaGeom);
+     }
+ 
+diff --git a/src/geom/GeometryFactory.cpp b/src/geom/GeometryFactory.cpp
+index 1454dc8..0482050 100644
+--- a/src/geom/GeometryFactory.cpp
++++ b/src/geom/GeometryFactory.cpp
+@@ -1055,6 +1055,8 @@ const GeometryFactory*
+ GeometryFactory::getDefaultInstance()
+ {
+     static GeometryFactory defInstance;
++    static const bool uncounted = (defInstance._uncounted = true);
++    (void) uncounted;
+     return &defInstance;
+ }
+ 
+@@ -1062,6 +1064,9 @@ GeometryFactory::getDefaultInstance()
+ void
+ GeometryFactory::addRef() const
+ {
++    if(_uncounted) {
++        return;
++    }
+     ++_refCount;
+ }
+ 
+@@ -1069,6 +1074,9 @@ GeometryFactory::addRef() const
+ void
+ GeometryFactory::dropRef() const
+ {
++    if(_uncounted) {
++        return;
++    }
+     if(! --_refCount) {
+         if(_autoDestroy) {
+             delete this;
+diff --git a/src/index/kdtree/KdTree.cpp b/src/index/kdtree/KdTree.cpp
+index e11626a..7677c2c 100644
+--- a/src/index/kdtree/KdTree.cpp
++++ b/src/index/kdtree/KdTree.cpp
+@@ -157,8 +157,16 @@ KdTree::queryNode(KdNode* currentNode, const geom::Envelope& queryEnv, bool odd,
+     // http://web.cs.wpi.edu/~cs2005/common/iterative.inorder
+     // Otherwise we may blow up the stack
+     // See https://github.com/qgis/QGIS/issues/45226
+-    typedef std::pair<KdNode*, bool> Pair;
+-    std::stack<Pair> activeNodes;
++    // The stack lives in a local array and spills to a vector only for very deep trees: std::stack's deque
++    // allocates on its first push, and this runs for every query. The traversal is the same.
++    struct Active {
++        KdNode* node;
++        bool odd;
++    };
++    constexpr std::size_t INLINE_DEPTH = 64;
++    Active inlineNodes[INLINE_DEPTH];
++    std::vector<Active> deepNodes;
++    std::size_t numActive = 0;
+     while(true)
+     {
+         if( currentNode != nullptr )
+@@ -175,7 +183,12 @@ KdTree::queryNode(KdNode* currentNode, const geom::Envelope& queryEnv, bool odd,
+             }
+             bool searchLeft = min < discriminant;
+ 
+-            activeNodes.emplace(currentNode, odd);
++            if (numActive < INLINE_DEPTH) {
++                inlineNodes[numActive] = Active{currentNode, odd};
++            } else {
++                deepNodes.push_back(Active{currentNode, odd});
++            }
++            numActive++;
+ 
+             // search is computed via in-order traversal
+             KdNode* leftNode = nullptr;
+@@ -189,11 +202,18 @@ KdTree::queryNode(KdNode* currentNode, const geom::Envelope& queryEnv, bool odd,
+                 currentNode = nullptr;
+             }
+         }
+-        else if( !activeNodes.empty() )
++        else if( numActive != 0 )
+         {
+-            currentNode = activeNodes.top().first;
+-            odd = activeNodes.top().second;
+-            activeNodes.pop();
++            numActive--;
++            Active top;
++            if (numActive < INLINE_DEPTH) {
++                top = inlineNodes[numActive];
++            } else {
++                top = deepNodes.back();
++                deepNodes.pop_back();
++            }
++            currentNode = top.node;
++            odd = top.odd;
+ 
+             if (queryEnv.contains(currentNode->getCoordinate())) {
+                 visitor.visit(currentNode);
+diff --git a/src/noding/snapround/HotPixelIndex.cpp b/src/noding/snapround/HotPixelIndex.cpp
+index 16f3ce6..c098477 100644
+--- a/src/noding/snapround/HotPixelIndex.cpp
++++ b/src/noding/snapround/HotPixelIndex.cpp
+@@ -13,18 +13,20 @@
+  *********************************************************************/
+ 
+ #include <geos/noding/snapround/HotPixelIndex.h>
+-#include <geos/index/kdtree/KdTree.h>
+ #include <geos/index/ItemVisitor.h>
+ #include <geos/geom/CoordinateSequence.h>
++#include <geos/constants.h>
+ 
+ #include <random>
+ #include <algorithm> // for std::min and std::max
+ #include <cassert>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
+ #include <memory>
+ 
+ using namespace geos::algorithm;
+ using namespace geos::geom;
+-using geos::index::kdtree::KdTree;
+ using geos::index::ItemVisitor;
+ 
+ namespace geos {
+@@ -35,11 +37,113 @@ namespace snapround { // geos.noding.snapround
+ HotPixelIndex::HotPixelIndex(const PrecisionModel* p_pm)
+     :
+     pm(p_pm),
+-    scaleFactor(p_pm->getScale()),
+-    index(new KdTree())
++    scaleFactor(p_pm->getScale())
+ {
+ }
+ 
++/*private static*/
++std::size_t
++HotPixelIndex::hashOf(double x, double y)
++{
++    // adding zero gives -0.0 the bits of 0.0, which it equals
++    x += 0.0;
++    y += 0.0;
++    uint64_t hx;
++    uint64_t hy;
++    std::memcpy(&hx, &x, sizeof(hx));
++    std::memcpy(&hy, &y, sizeof(hy));
++    uint64_t h = hx * 0x9E3779B97F4A7C15ull;
++    h ^= (hy + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2)) * 0xC2B2AE3D27D4EB4Full;
++    h ^= h >> 32;
++    h *= 0xD6E8FEB86659FD93ull;
++    h ^= h >> 32;
++    return static_cast<std::size_t>(h);
++}
++
++/*private*/
++void
++HotPixelIndex::insertInTable(HotPixel* hp)
++{
++    const std::size_t mask = table.size() - 1;
++    const CoordinateXY& c = hp->getCoordinate();
++    std::size_t i = hashOf(c.x, c.y) & mask;
++    while (table[i] != nullptr) {
++        i = (i + 1) & mask;
++    }
++    table[i] = hp;
++}
++
++/*private*/
++void
++HotPixelIndex::buildGrid()
++{
++    gridReady = true;
++    gridPixels.clear();
++    gridStart.clear();
++    gridNx = 1;
++    gridNy = 1;
++    gridMinX = 0.0;
++    gridMinY = 0.0;
++    gridCellsPerX = 0.0;
++    gridCellsPerY = 0.0;
++    const std::size_t n = hotPixelQue.size();
++    if (n == 0) {
++        return;
++    }
++    double minX = DoubleInfinity;
++    double minY = DoubleInfinity;
++    double maxX = DoubleNegInfinity;
++    double maxY = DoubleNegInfinity;
++    for (const HotPixel& hp : hotPixelQue) {
++        const CoordinateXY& c = hp.getCoordinate();
++        if (c.x < minX) minX = c.x;
++        if (c.x > maxX) maxX = c.x;
++        if (c.y < minY) minY = c.y;
++        if (c.y > maxY) maxY = c.y;
++    }
++    // About one square cell per pixel. Without a usable extent every pixel is in one cell.
++    const double width = maxX - minX;
++    const double height = maxY - minY;
++    if (std::isfinite(width) && std::isfinite(height) && (width > 0.0 || height > 0.0)) {
++        const double count = static_cast<double>(n);
++        double nx = 1.0;
++        double ny = 1.0;
++        if (width > 0.0 && height > 0.0) {
++            const double side = std::sqrt(width * height / count);
++            nx = std::ceil(width / side);
++            ny = std::ceil(height / side);
++        }
++        else if (width > 0.0) {
++            nx = count;
++        }
++        else {
++            ny = count;
++        }
++        gridNx = (nx >= 1.0 && nx < count) ? static_cast<std::size_t>(nx) : (nx >= count ? n : 1);
++        gridNy = (ny >= 1.0 && ny < count) ? static_cast<std::size_t>(ny) : (ny >= count ? n : 1);
++        gridMinX = minX;
++        gridMinY = minY;
++        gridCellsPerX = width > 0.0 ? static_cast<double>(gridNx) / width : 0.0;
++        gridCellsPerY = height > 0.0 ? static_cast<double>(gridNy) / height : 0.0;
++    }
++    auto cell = [this](const HotPixel& hp) {
++        const CoordinateXY& c = hp.getCoordinate();
++        return cellOf(c.y, gridMinY, gridCellsPerY, gridNy) * gridNx + cellOf(c.x, gridMinX, gridCellsPerX, gridNx);
++    };
++    gridStart.assign(gridNx * gridNy + 1, 0);
++    for (const HotPixel& hp : hotPixelQue) {
++        gridStart[cell(hp) + 1]++;
++    }
++    for (std::size_t i = 1; i < gridStart.size(); i++) {
++        gridStart[i] += gridStart[i - 1];
++    }
++    gridPixels.resize(n);
++    std::vector<std::size_t> next(gridStart.begin(), gridStart.end() - 1);
++    for (HotPixel& hp : hotPixelQue) {
++        gridPixels[next[cell(hp)]++] = &hp;
++    }
++}
++
+ 
+ /*public*/
+ HotPixel*
+@@ -73,7 +177,17 @@ HotPixelIndex::addRounded(const CoordinateXYZM& pRound)
+     // HotPixel.
+     hp = &(hotPixelQue.back());
+ 
+-    index->insert(hp->getCoordinate(), hp);
++    // at most half full, so that a search ends at an empty slot after a few steps
++    if (hotPixelQue.size() * 2 > table.size()) {
++        table.assign(table.empty() ? 64 : table.size() * 2, nullptr);
++        for (HotPixel& other : hotPixelQue) {
++            insertInTable(&other);
++        }
++    }
++    else {
++        insertInTable(hp);
++    }
++    gridReady = false;
+     return hp;
+ }
+ 
+@@ -90,8 +204,9 @@ HotPixelIndex::add(const CoordinateSequence *pts)
+     for (std::size_t i = 0, sz = pts->size(); i < sz; i++)
+         idxs.push_back(i);
+ 
+-    std::random_device rd;
+-    std::mt19937 g(rd());
++    // Any order that isn't spatially sorted keeps the tree balanced, and the tree's shape doesn't change the
++    // snapping. A fixed-seed generator avoids a random_device read and a Mersenne Twister setup per call.
++    std::minstd_rand g(1);
+     std::shuffle(idxs.begin(), idxs.end(), g);
+ 
+     switch(pts->getCoordinateType()){
+@@ -110,8 +225,9 @@ HotPixelIndex::add(const std::vector<geom::Coordinate>& pts)
+     for (std::size_t i = 0, sz = pts.size(); i < sz; i++)
+         idxs.push_back(i);
+ 
+-    std::random_device rd;
+-    std::mt19937 g(rd());
++    // Any order that isn't spatially sorted keeps the tree balanced, and the tree's shape doesn't change the
++    // snapping. A fixed-seed generator avoids a random_device read and a Mersenne Twister setup per call.
++    std::minstd_rand g(1);
+     std::shuffle(idxs.begin(), idxs.end(), g);
+ 
+     for (auto i : idxs) {
+@@ -141,23 +257,21 @@ HotPixelIndex::addNodes(const std::vector<geom::Coordinate>& pts)
+ 
+ /*private*/
+ HotPixel*
+-HotPixelIndex::find(const geom::Coordinate& pixelPt)
++HotPixelIndex::find(const geom::CoordinateXY& pixelPt)
+ {
+-    index::kdtree::KdNode *kdNode = index->query(pixelPt);
+-    if (kdNode == nullptr) {
++    if (table.empty()) {
+         return nullptr;
+     }
+-    return (HotPixel*)(kdNode->getData());
+-}
+-
+-
+-/*public*/
+-void
+-HotPixelIndex::query(const CoordinateXY& p0, const CoordinateXY& p1, index::kdtree::KdNodeVisitor& visitor)
+-{
+-    Envelope queryEnv(p0, p1);
+-    queryEnv.expandBy(1.0 / scaleFactor);
+-    index->query(queryEnv, visitor);
++    const std::size_t mask = table.size() - 1;
++    for (std::size_t i = hashOf(pixelPt.x, pixelPt.y) & mask; ; i = (i + 1) & mask) {
++        HotPixel* hp = table[i];
++        if (hp == nullptr) {
++            return nullptr;
++        }
++        if (hp->getCoordinate().equals2D(pixelPt)) {
++            return hp;
++        }
++    }
+ }
+ 
+ 
+diff --git a/src/noding/snapround/SnapRoundingNoder.cpp b/src/noding/snapround/SnapRoundingNoder.cpp
+index 8eca8dd..be35266 100644
+--- a/src/noding/snapround/SnapRoundingNoder.cpp
++++ b/src/noding/snapround/SnapRoundingNoder.cpp
+@@ -195,7 +195,7 @@ void
+ SnapRoundingNoder::snapSegment(const CoordinateXY& p0, const CoordinateXY& p1, NodedSegmentString* ss, std::size_t segIndex)
+ {
+     /* First define a visitor to use in the pixelIndex.query() */
+-    struct SnapRoundingVisitor : KdNodeVisitor {
++    struct SnapRoundingVisitor {
+         const CoordinateXY& p0;
+         const CoordinateXY& p1;
+         NodedSegmentString* ss;
+@@ -204,8 +204,7 @@ SnapRoundingNoder::snapSegment(const CoordinateXY& p0, const CoordinateXY& p1, N
+         SnapRoundingVisitor(const CoordinateXY& pp0, const CoordinateXY& pp1, NodedSegmentString* pss, std::size_t psegIndex)
+             : p0(pp0), p1(pp1), ss(pss), segIndex(psegIndex) {};
+ 
+-        void visit(KdNode* node) override {
+-            HotPixel* hp = static_cast<HotPixel*>(node->getData());
++        void operator()(HotPixel* hp) {
+             /**
+             * If the hot pixel is not a node, and it contains one of the segment vertices,
+             * then that vertex is the source for the hot pixel.
+@@ -253,32 +252,14 @@ SnapRoundingNoder::addVertexNodeSnaps(NodedSegmentString* ss)
+ void
+ SnapRoundingNoder::snapVertexNode(const CoordinateXY& p0, NodedSegmentString* ss, std::size_t segIndex)
+ {
+-
+-    /* First define a visitor to use in the pixelIndex.query() */
+-    struct SnapRoundingVertexNodeVisitor : KdNodeVisitor {
+-
+-        const CoordinateXY& p0;
+-        NodedSegmentString* ss;
+-        std::size_t segIndex;
+-
+-        SnapRoundingVertexNodeVisitor(const CoordinateXY& pp0, NodedSegmentString* pss, std::size_t psegIndex)
+-            : p0(pp0), ss(pss), segIndex(psegIndex) {};
+-
+-        void visit(KdNode* node) override {
+-            HotPixel* hp = static_cast<HotPixel*>(node->getData());
+-
+-            /**
+-            * If vertex pixel is a node, add it.
+-            */
+-            if (hp->isNode() && hp->getCoordinate().equals2D(p0)) {
+-                ss->addIntersection(p0, segIndex);
+-            }
+-        }
+-    };
+-
+-    /* Then run the query with the visitor */
+-    SnapRoundingVertexNodeVisitor srv(p0, ss, segIndex);
+-    pixelIndex.query(p0, p0, srv);
++    /**
++    * Only a node pixel at exactly p0 adds a node, so look that pixel up instead of querying the pixels
++    * around p0. The exact search finds the same pixel the query would visit.
++    */
++    HotPixel* hp = pixelIndex.findRounded(p0);
++    if (hp != nullptr && hp->isNode()) {
++        ss->addIntersection(p0, segIndex);
++    }
+ }
+ 
+ 
+diff --git a/src/operation/buffer/BufferBuilder.cpp b/src/operation/buffer/BufferBuilder.cpp
+index 04340f4..798bab4 100644
+--- a/src/operation/buffer/BufferBuilder.cpp
++++ b/src/operation/buffer/BufferBuilder.cpp
+@@ -56,6 +56,7 @@
+ #include <geos/util/Interrupt.h>
+ 
+ #include <cassert>
++#include <cmath>
+ #include <vector>
+ #include <iomanip>
+ #include <algorithm>
+@@ -771,7 +772,44 @@ BufferBuilder::buildSubgraphs(const std::vector<BufferSubgraph*>& subgraphList,
+     std::cerr << __FUNCTION__ << " got " << subgraphList.size() << " subgraphs" << std::endl;
+ #endif
+     std::vector<BufferSubgraph*> processedGraphs;
+-    for(std::size_t i = 0, n = subgraphList.size(); i < n; i++) {
++
++    // A subgraph's depth comes from the subgraphs built before it that a ray from its rightmost point reaches.
++    // The locater skips those whose envelope the ray misses, but looking at every earlier subgraph made the
++    // buffer of a polygon with thousands of parts quadratic. So built subgraphs are also kept in bands of y, in
++    // the order they were built: the band of the ray's y holds every subgraph whose envelope spans that y, and
++    // the locater finds the same segments in the same order.
++    const std::size_t n = subgraphList.size();
++    std::vector<std::vector<BufferSubgraph*>> bands;
++    double bandMinY = 0.0;
++    double bandsPerY = 0.0;
++    if(n >= 32) {
++        double minY = DoubleInfinity;
++        double maxY = DoubleNegInfinity;
++        for(BufferSubgraph* subgraph : subgraphList) {
++            const Envelope* env = subgraph->getEnvelope();
++            if(env->getMinY() < minY) {
++                minY = env->getMinY();
++            }
++            if(env->getMaxY() > maxY) {
++                maxY = env->getMaxY();
++            }
++        }
++        if(std::isfinite(minY) && std::isfinite(maxY) && maxY > minY) {
++            bands.resize(std::min<std::size_t>(std::max<std::size_t>(n / 8, 8), 2048));
++            bandMinY = minY;
++            bandsPerY = static_cast<double>(bands.size()) / (maxY - minY);
++        }
++    }
++    // never decreases as y grows, so a y between two others has a band between theirs
++    auto bandOf = [&](double y) -> std::size_t {
++        const double b = (y - bandMinY) * bandsPerY;
++        if(!(b > 0.0)) {
++            return 0;
++        }
++        return b >= static_cast<double>(bands.size()) ? bands.size() - 1 : static_cast<std::size_t>(b);
++    };
++
++    for(std::size_t i = 0; i < n; i++) {
+         BufferSubgraph* subgraph = subgraphList[i];
+         Coordinate* p = subgraph->getRightmostCoordinate();
+         assert(p);
+@@ -780,7 +818,9 @@ BufferBuilder::buildSubgraphs(const std::vector<BufferSubgraph*>& subgraphList,
+         std::cerr << " " << i << ") Subgraph[" << subgraph << "]" << std::endl;
+         std::cerr << "  rightmost Coordinate " << *p;
+ #endif
+-        SubgraphDepthLocater locater(&processedGraphs);
++        // a ray whose y is not a number is compared with every subgraph, as before
++        const bool banded = !bands.empty() && std::isfinite(p->y);
++        SubgraphDepthLocater locater(banded ? &bands[bandOf(p->y)] : &processedGraphs);
+ #if GEOS_DEBUG
+         std::cerr << " after SubgraphDepthLocater processedGraphs contain "
+                   << processedGraphs.size()
+@@ -798,6 +838,16 @@ BufferBuilder::buildSubgraphs(const std::vector<BufferSubgraph*>& subgraphList,
+                   << "   " << subgraph->getNodes()->size() << " Nodes " << std::endl;
+ #endif
+         processedGraphs.push_back(subgraph);
++        if(!bands.empty()) {
++            // an envelope with a bound that is not a number is never skipped, so it goes in every band
++            const Envelope* env = subgraph->getEnvelope();
++            const bool spansAll = !std::isfinite(env->getMinY()) || !std::isfinite(env->getMaxY());
++            const std::size_t first = spansAll ? 0 : bandOf(env->getMinY());
++            const std::size_t last = spansAll ? bands.size() - 1 : bandOf(env->getMaxY());
++            for(std::size_t b = first; b <= last; b++) {
++                bands[b].push_back(subgraph);
++            }
++        }
+ #if GEOS_DEBUG
+         std::cerr << " added " << subgraph << " to processedGraphs, new size is "
+                   << processedGraphs.size() << std::endl;
+diff --git a/src/operation/buffer/BufferSubgraph.cpp b/src/operation/buffer/BufferSubgraph.cpp
+index f43eb16..45ef7b1 100644
+--- a/src/operation/buffer/BufferSubgraph.cpp
++++ b/src/operation/buffer/BufferSubgraph.cpp
+@@ -29,7 +29,9 @@
+ #include <geos/geom/Position.h>
+ #include <geos/util.h>
+ 
++#include <algorithm>
+ #include <cassert>
++#include <cmath>
+ #include <vector>
+ #include <iostream>
+ #include <list>
+@@ -55,7 +57,10 @@ BufferSubgraph::BufferSubgraph()
+     dirEdgeList(),
+     nodes(),
+     rightMostCoord(nullptr),
+-    env(nullptr)
++    env(nullptr),
++    edgeBandMinY(0.0),
++    edgeBandsPerY(0.0),
++    edgeBandsBuilt(false)
+ {
+ }
+ 
+@@ -308,6 +313,56 @@ BufferSubgraph::contains(std::set<Node*>& nodeSet, Node* node)
+     return false;
+ }
+ 
++/*public*/
++std::vector<DirectedEdge*>*
++BufferSubgraph::getDirectedEdgesAtY(double y)
++{
++    // few edges, or a y that is not a number, which the caller compares with every edge
++    if(dirEdgeList.size() < 64 || !std::isfinite(y)) {
++        return &dirEdgeList;
++    }
++    if(!edgeBandsBuilt) {
++        edgeBandsBuilt = true;
++        const Envelope* subgraphEnv = getEnvelope();
++        const double minY = subgraphEnv->getMinY();
++        const double maxY = subgraphEnv->getMaxY();
++        if(std::isfinite(minY) && std::isfinite(maxY) && maxY > minY) {
++            edgeBands.resize(std::min<std::size_t>(dirEdgeList.size() / 16, 1024));
++            edgeBandMinY = minY;
++            edgeBandsPerY = static_cast<double>(edgeBands.size()) / (maxY - minY);
++            for(DirectedEdge* de : dirEdgeList) {
++                if(!de->isForward()) {
++                    continue;
++                }
++                const Envelope* edgeEnv = de->getEdge()->getEnvelope();
++                // an envelope with a bound that is not a number is never skipped, so it goes in every band
++                const bool spansAll = !std::isfinite(edgeEnv->getMinY()) || !std::isfinite(edgeEnv->getMaxY());
++                const std::size_t first = spansAll ? 0 : edgeBandOf(edgeEnv->getMinY());
++                const std::size_t last = spansAll ? edgeBands.size() - 1 : edgeBandOf(edgeEnv->getMaxY());
++                for(std::size_t b = first; b <= last; b++) {
++                    edgeBands[b].push_back(de);
++                }
++            }
++        }
++    }
++    if(edgeBands.empty()) {
++        return &dirEdgeList;
++    }
++    return &edgeBands[edgeBandOf(y)];
++}
++
++/*private*/
++std::size_t
++BufferSubgraph::edgeBandOf(double y) const
++{
++    // never decreases as y grows, so a y between two others has a band between theirs
++    const double b = (y - edgeBandMinY) * edgeBandsPerY;
++    if(!(b > 0.0)) {
++        return 0;
++    }
++    return b >= static_cast<double>(edgeBands.size()) ? edgeBands.size() - 1 : static_cast<std::size_t>(b);
++}
++
+ /*public*/
+ Envelope*
+ BufferSubgraph::getEnvelope()
+diff --git a/src/operation/buffer/PolygonBuilder.cpp b/src/operation/buffer/PolygonBuilder.cpp
+index fa0dd46..decbd0e 100644
+--- a/src/operation/buffer/PolygonBuilder.cpp
++++ b/src/operation/buffer/PolygonBuilder.cpp
+@@ -115,10 +115,17 @@ PolygonBuilder::add(const std::vector<DirectedEdge*>* dirEdges,
+ 
+     sortShellsAndHoles(edgeRings, shellList, freeHoleList);
+ 
++    // BufferBuilder calls this once per subgraph, and shellList holds the shells of every subgraph so far.
++    // A locator for each of them on every call made a buffer of a polygon with thousands of parts take seconds
++    // in allocations alone, so a shell gets its locator when a hole is first tested against it, and none are
++    // made when there are no free holes to place.
++    if(freeHoleList.empty()) {
++        return;
++    }
+     std::vector<FastPIPRing> indexedshellist;
++    indexedshellist.reserve(shellList.size());
+     for(auto const& shell : shellList) {
+-        FastPIPRing pipRing { shell, new geos::algorithm::locate::IndexedPointInAreaLocator(*shell->getLinearRing()) };
+-        indexedshellist.push_back(pipRing);
++        indexedshellist.push_back(FastPIPRing{ shell, nullptr });
+     }
+     placeFreeHoles(indexedshellist, freeHoleList);
+     //Assert: every hole on freeHoleList has a shell assigned to it
+@@ -313,7 +320,7 @@ PolygonBuilder::findEdgeRingContaining(EdgeRing* testEr,
+     EdgeRing* minShell = nullptr;
+     const Envelope* minShellEnv = nullptr;
+ 
+-    for(auto const& tryShell : newShellList) {
++    for(auto& tryShell : newShellList) {
+         LinearRing* tryShellRing = tryShell.edgeRing->getLinearRing();
+         const Envelope* tryShellEnv = tryShellRing->getEnvelopeInternal();
+         // the hole envelope cannot equal the shell envelope
+@@ -330,6 +337,9 @@ PolygonBuilder::findEdgeRingContaining(EdgeRing* testEr,
+         const CoordinateXY& testPt = operation::polygonize::EdgeRing::ptNotInList(testRing->getCoordinatesRO(), tsrcs);
+ 
+         bool isContained = false;
++        if(tryShell.pipLocator == nullptr) {
++            tryShell.pipLocator = new geos::algorithm::locate::IndexedPointInAreaLocator(*tryShellRing);
++        }
+         if(tryShell.pipLocator->locate(&testPt) != Location::EXTERIOR) {
+             isContained = true;
+         }
+diff --git a/src/operation/buffer/SubgraphDepthLocater.cpp b/src/operation/buffer/SubgraphDepthLocater.cpp
+index b19ced9..05f7dcd 100644
+--- a/src/operation/buffer/SubgraphDepthLocater.cpp
++++ b/src/operation/buffer/SubgraphDepthLocater.cpp
+@@ -214,7 +214,7 @@ SubgraphDepthLocater::findStabbedSegments(const Coordinate& stabbingRayLeftPt,
+             continue;
+         }
+ 
+-        findStabbedSegments(stabbingRayLeftPt, bsg->getDirectedEdges(),
++        findStabbedSegments(stabbingRayLeftPt, bsg->getDirectedEdgesAtY(stabbingRayLeftPt.y),
+                             stabbedSegments);
+     }
+ }
+diff --git a/src/util/math.cpp b/src/util/math.cpp
+index 8a0f98e..ea2e2b3 100644
+--- a/src/util/math.cpp
++++ b/src/util/math.cpp
+@@ -51,39 +51,6 @@ sym_round(double val)
+     }
+ }
+ 
+-/*
+- * Asymmetric Rounding Algorithm  - equivalent to Java Math.round()
+- */
+-double GEOS_DLL
+-java_math_round(double val)
+-{
+-    double n;
+-    double f = std::fabs(std::modf(val, &n));
+-
+-    if(val >= 0) {
+-        if(f < 0.5) {
+-            return std::floor(val);
+-        }
+-        else if(f > 0.5) {
+-            return std::ceil(val);
+-        }
+-        else {
+-            return (n + 1.0);
+-        }
+-    }
+-    else {
+-        if(f < 0.5) {
+-            return std::ceil(val);
+-        }
+-        else if(f > 0.5) {
+-            return std::floor(val);
+-        }
+-        else {
+-            return n;
+-        }
+-    }
+-} // java_math_round
+-
+ /*
+  * Implementation of rint()
+  */

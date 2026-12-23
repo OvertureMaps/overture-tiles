@@ -1,0 +1,110 @@
+Makes GEOS 3.15.0's buffer(0) behave like JTS 1.20, the version Planetiler 0.10.2 uses, so repaired
+polygons come out in the same order and shape:
+
+- BufferBuilder: JTS sorts buffer subgraphs with the stable Collections.sort, GEOS with std::sort.
+  Subgraphs whose rightmost x ties (common at the tile buffer edge) then come out in another order.
+- SubgraphDepthLocater: GEOS has a newer DepthSegment ordering than JTS 1.20. Restore the JTS 1.20 one,
+  which decides the depth (shell or hole) of some subgraphs differently.
+
+--- a/src/operation/buffer/BufferBuilder.cpp
++++ b/src/operation/buffer/BufferBuilder.cpp
+@@ -758,7 +758,7 @@
+      * subgraphs for shells will have been built before the subgraphs for
+      * any holes they contain
+      */
+-    std::sort(subgraphList.begin(), subgraphList.end(), BufferSubgraphGT);
++    std::stable_sort(subgraphList.begin(), subgraphList.end(), BufferSubgraphGT);
+ }
+ 
+ /*private*/
+--- a/src/operation/buffer/SubgraphDepthLocater.cpp
++++ b/src/operation/buffer/SubgraphDepthLocater.cpp
+@@ -112,60 +112,42 @@
+     compareTo(const DepthSegment& other) const
+     {
+         /**
+-         * If segments are disjoint in X, X values provides ordering.
+-         * This is the most common case.
++         * If segment envelopes do not overlap, then
++         * can use standard segment lexicographic ordering.
+          */
+-        if (upwardSeg.minX() > other.upwardSeg.maxX())
+-            return 1;
+-        if (upwardSeg.maxX() < other.upwardSeg.minX())
+-            return -1;
++        if (upwardSeg.minX() >= other.upwardSeg.maxX()
++                || upwardSeg.maxX() <= other.upwardSeg.minX()
++                || upwardSeg.minY() >= other.upwardSeg.maxY()
++                || upwardSeg.maxY() <= other.upwardSeg.minY()) {
++            return upwardSeg.compareTo(other.upwardSeg);
++        }
++
+         /**
+-         * The segments Y ranges should intersect since they lie on same stabbing line.
+-         * But check for this and provide a result based on Y ordering
++         * Otherwise if envelopes overlap, use relative segment orientation.
++         *
++         * Collinear segments should be evaluated by previous logic
+          */
+-        if (upwardSeg.minY() > other.upwardSeg.maxY())
+-            return 1;
+-        if (upwardSeg.maxY() < other.upwardSeg.minY())
+-            return -1;
+-        
++        int orientIndex = upwardSeg.orientationIndex(other.upwardSeg);
++        if (orientIndex != 0) {
++            return orientIndex;
++        }
++
+         /**
+-         * Check if some segment point is left or right
+-         * of the other segment in its Y extent.
++         * If comparison between this and other is indeterminate,
++         * try the opposite call order.
++         * The sign of the result needs to be flipped.
+          */
+-        int comp00 = comparePointInYExtent(upwardSeg.p0, other.upwardSeg);
+-        if (comp00 != 0) return comp00;
+-        int comp01 = comparePointInYExtent(upwardSeg.p1, other.upwardSeg);
+-        if (comp01 != 0) return comp01;
+-        //-- negate orientation for other/this checks
+-        int comp10 = -comparePointInYExtent(other.upwardSeg.p0, upwardSeg);
+-        if (comp10 != 0) return comp10;
+-        int comp11 = -comparePointInYExtent(other.upwardSeg.p1, upwardSeg);
+-        if (comp11 != 0) return comp11;
+-        
++        orientIndex = -1 * other.upwardSeg.orientationIndex(upwardSeg);
++        if (orientIndex != 0) {
++            return orientIndex;
++        }
++
+         /**
+-         * If point checks in Y range are indeterminate,
+-         * segments touch at a point
+-         * and lie above and below that point, or are horizontal.
+-         * Order according to their Y values.
+-         * (The ordering in this case doesn't matter, it just has to be consistent)
++         * If segment envelopes overlap and they are collinear,
++         * since segments do not cross they must be equal.
+          */
+-        if (upwardSeg.maxY() > other.upwardSeg.maxY())
+-            return 1;
+-        if (upwardSeg.maxY() < other.upwardSeg.maxY())
+-            return -1;
+-        
+-        /**
+-         * If both are horizontal order by X
+-         */
+-        if (upwardSeg.isHorizontal() && other.upwardSeg.isHorizontal()) {
+-            if (upwardSeg.minX() < other.upwardSeg.minX())
+-                return -1;
+-            if (upwardSeg.minX() > other.upwardSeg.minX())
+-                return 1;
+-        }
+-        
+         // assert: segments are equal
+-        return 0;    
++        return 0;
+     }
+ };
+ 
