@@ -27,6 +27,9 @@ pub struct Summary {
     pub different: u64,
 }
 
+/// Entry in A, entry in B and zoom of a group of common tiles.
+type PairKey = (u32, u32, u8);
+
 pub fn compare(a: &Path, b: &Path, max_report: usize) -> Result<Summary> {
     let ra = Reader::open(a)?;
     let rb = Reader::open(b)?;
@@ -35,9 +38,11 @@ pub fn compare(a: &Path, b: &Path, max_report: usize) -> Result<Summary> {
     let (mut i, mut j) = (0, 0);
     let mut only_a = Vec::new();
     let mut only_b = Vec::new();
-    // unique (entryA, entryB) pairs -> first tile id and count
-    let mut pairs: FxHashMap<(u32, u32), (u64, u64)> = FxHashMap::default();
+    // unique (entryA, entryB, zoom) -> first tile id and count; a run can span zooms
+    let mut pairs: FxHashMap<PairKey, (u64, u64)> = FxHashMap::default();
     let mut common = 0u64;
+    // ids are sorted, so the zoom only grows: zoom z + 1 starts at id (4^(z+1) - 1) / 3
+    let (mut zoom, mut next_zoom_start) = (0u8, 1u64);
     while i < ta.len() || j < tb.len() {
         if j >= tb.len() || (i < ta.len() && ta[i].0 < tb[j].0) {
             only_a.push(ta[i].0);
@@ -47,16 +52,20 @@ pub fn compare(a: &Path, b: &Path, max_report: usize) -> Result<Summary> {
             j += 1;
         } else {
             common += 1;
-            pairs.entry((ta[i].1, tb[j].1)).and_modify(|v| v.1 += 1).or_insert((ta[i].0, 1));
+            while ta[i].0 >= next_zoom_start {
+                zoom += 1;
+                next_zoom_start = next_zoom_start * 4 + 1;
+            }
+            pairs.entry((ta[i].1, tb[j].1, zoom)).and_modify(|v| v.1 += 1).or_insert((ta[i].0, 1));
             i += 1;
             j += 1;
         }
     }
-    let pair_list: Vec<((u32, u32), (u64, u64))> = pairs.into_iter().collect();
+    let pair_list: Vec<(PairKey, (u64, u64))> = pairs.into_iter().collect();
     // collapse pairs pointing at identical blob offsets to avoid decompressing the same data repeatedly
     let results: Vec<(u64, u64, bool)> = pair_list
         .par_iter()
-        .map(|&((ea, eb), (tile, count))| {
+        .map(|&((ea, eb, _), (tile, count))| {
             let da = ra.tile_bytes(&ra.entries[ea as usize]);
             let db = rb.tile_bytes(&rb.entries[eb as usize]);
             let same = da == db || matches!((maybe_gunzip(da), maybe_gunzip(db)), (Ok(a), Ok(b)) if a == b);
@@ -148,6 +157,12 @@ pub fn describe_difference(ra: &Reader, ea: &Entry, rb: &Reader, eb: &Entry) -> 
         return format!("layers differ: {names_a:?} vs {names_b:?}");
     }
     for (la, lb) in a.iter().zip(b.iter()) {
+        if (la.extent, la.version) != (lb.extent, lb.version) {
+            return format!(
+                "layer {}: extent {} version {} vs extent {} version {}",
+                la.name, la.extent, la.version, lb.extent, lb.version
+            );
+        }
         if la.features.len() != lb.features.len() {
             let ids_a: std::collections::BTreeSet<_> = la.features.iter().map(|f| f.id).collect();
             let ids_b: std::collections::BTreeSet<_> = lb.features.iter().map(|f| f.id).collect();
@@ -292,7 +307,11 @@ fn same_shapes(ra: &Reader, ea: &Entry, rb: &Reader, eb: &Entry) -> bool {
         return false;
     }
     for (la, lb) in a.iter().zip(b.iter()) {
-        if la.name != lb.name || la.features.len() != lb.features.len() {
+        if la.name != lb.name
+            || la.extent != lb.extent
+            || la.version != lb.version
+            || la.features.len() != lb.features.len()
+        {
             return false;
         }
         for (fa, fb) in la.features.iter().zip(lb.features.iter()) {

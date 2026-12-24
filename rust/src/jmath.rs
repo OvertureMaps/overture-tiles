@@ -196,18 +196,16 @@ pub fn log(mut x: f64) -> f64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn matches_java_samples_if_available() {
-        // produced by a Java program writing (lat, Math.sin(lat*RAD), worldY) triples as big-endian doubles
-        let Ok(b) = std::fs::read("/tmp/jm/java.bin") else { return };
+    /// Counts the `(lat, Math.sin(lat*RAD), worldY)` big-endian triples from `tools/JavaMathSamples.java` that
+    /// `sin` and `log` don't reproduce bit for bit.
+    fn mismatches(b: &[u8]) -> (usize, usize) {
         let rad = std::f64::consts::PI / 180.0;
         let (mut sd, mut yd) = (0, 0);
         for c in b.chunks(24) {
             let lat = f64::from_be_bytes(c[0..8].try_into().unwrap());
             let jsin = f64::from_be_bytes(c[8..16].try_into().unwrap());
             let jy = f64::from_be_bytes(c[16..24].try_into().unwrap());
-            let s = sin(lat * rad);
-            if s.to_bits() != jsin.to_bits() {
+            if sin(lat * rad).to_bits() != jsin.to_bits() {
                 sd += 1;
             }
             let y = 0.5 - 0.25 * log((1.0 + jsin) / (1.0 - jsin)) / std::f64::consts::PI;
@@ -215,6 +213,20 @@ mod tests {
                 yd += 1;
             }
         }
-        assert_eq!((sd, yd), (0, 0), "sin/worldY mismatches vs Java");
+        (sd, yd)
+    }
+
+    #[test]
+    fn matches_java_samples() {
+        // the first 500 of each half of JavaMathSamples' output, from Corretto 25 on aarch64
+        let b = include_bytes!("testdata/java-math-samples.bin");
+        assert_eq!(b.len(), 1000 * 24);
+        assert_eq!(mismatches(b), (0, 0), "sin/worldY mismatches vs Java");
+    }
+
+    #[test]
+    fn matches_all_java_samples_if_available() {
+        let Ok(b) = std::fs::read("/tmp/jm/java.bin") else { return };
+        assert_eq!(mismatches(&b), (0, 0), "sin/worldY mismatches vs Java");
     }
 }

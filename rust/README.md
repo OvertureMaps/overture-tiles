@@ -318,7 +318,8 @@ quick test; `--help` lists the other options. The image's `bbox.sh` leaves Base'
 java -cp planetiler.jar tools/SnapHarness.java /tmp/piece
 ```
 
-`tools/JavaMathSamples.java` writes Java reference values for the `jmath` unit test.
+`tools/JavaMathSamples.java` writes Java reference values for the `jmath` unit tests. A sample of them is checked
+in as `src/testdata/java-math-samples.bin`, and the full set is checked too when it is at `/tmp/jm/java.bin`.
 
 ## To do
 

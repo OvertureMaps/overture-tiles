@@ -36,13 +36,17 @@ echo "$(overture-tiles --version); cpus: $(nproc); disk: $(df -h --output=avail 
 args=(--theme "$theme" --output "$data/$theme.pmtiles" --tiles-version "${TILES_VERSION:-dev}")
 [ -z "${BBOX:-}" ] || args+=("--bbox=$BBOX")
 # Fargate shows more memory in /proc/meminfo than the task has and sets no cgroup limit, so plan for the task's
-# memory from the ECS task metadata.
+# memory from the ECS task metadata, or this container's own limit when it is smaller.
 if [ -n "${ECS_CONTAINER_METADATA_URI_V4:-}" ]; then
-  task_mib=$(curl -sf "$ECS_CONTAINER_METADATA_URI_V4/task" |
-    python3 -c 'import json, sys; print(json.load(sys.stdin)["Limits"]["Memory"])' 2> /dev/null || true)
-  if [ -n "$task_mib" ]; then
-    echo "task memory: $task_mib MiB"
-    args+=(--memory "$(awk -v m="$task_mib" 'BEGIN { printf "%.1f", m * 1048576 / 1e9 }')")
+  limit_mib() {
+    curl -sf "$1" | python3 -c 'import json, sys; print(json.load(sys.stdin)["Limits"]["Memory"])' 2> /dev/null || true
+  }
+  task_mib=$(limit_mib "$ECS_CONTAINER_METADATA_URI_V4/task")
+  container_mib=$(limit_mib "$ECS_CONTAINER_METADATA_URI_V4")
+  memory_mib=$(printf '%s\n' "$task_mib" "$container_mib" | awk '$1 > 0' | sort -n | head -1)
+  if [ -n "$memory_mib" ]; then
+    echo "task memory: ${task_mib:-unknown} MiB, container memory: ${container_mib:-unknown} MiB"
+    args+=(--memory "$(awk -v m="$memory_mib" 'BEGIN { printf "%.1f", m * 1048576 / 1e9 }')")
   fi
 fi
 
