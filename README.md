@@ -38,6 +38,9 @@ All six themes (`addresses`, `base`, `buildings`, `divisions`, `places`, `transp
 
 Currently, profiles are fixed within the Docker image. There are plans to support custom profiles in the future.
 
+## Rust generator (experimental)
+[rust/](rust/) holds an experimental Rust port of the Planetiler profiles. It builds the same tiles faster and takes the same environment variables. It is published as `ghcr.io/overturemaps/overture-tiles:latest-rust`, while `latest` stays the Planetiler image. Until the Planetiler code is retired, a change to a profile should be made in both. See [rust/README.md](rust/README.md).
+
 ## Development
 
 ### Prerequisites

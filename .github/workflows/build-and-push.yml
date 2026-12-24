@@ -21,6 +21,8 @@ concurrency:
 jobs:
   build-and-push:
     name: Build and push Docker image
+    # rust-v* tags are the Rust generator's, published by rust-release.yml
+    if: ${{ !startsWith(github.event.release.tag_name, 'rust-v') }}
     runs-on: ubuntu-22.04-arm
 
     permissions:
