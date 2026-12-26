@@ -304,8 +304,25 @@ pub fn free_space(path: &Path) -> Option<u64> {
     (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then(|| st.f_bavail as u64 * st.f_frsize as u64)
 }
 
+/// Downloading keeps two files open for every input file, more than some systems allow by default (256 on macOS).
+fn raise_open_file_limit() {
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        // macOS rejects a soft limit above OPEN_MAX (10240), even when the hard limit is higher
+        let wanted = limit.rlim_max.min(10240);
+        if limit.rlim_cur < wanted {
+            limit.rlim_cur = wanted;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
 /// Fetches what a build of `theme` within `bounds` reads from `release` into `dir`, and returns the files.
 pub fn fetch(theme: Theme, release: &str, bounds: &Bounds, dir: &Path) -> Result<Vec<InputFile>> {
+    raise_open_file_limit();
     let agent = agent();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(CONNECTIONS).build()?;
     let dir = dir.join(release);

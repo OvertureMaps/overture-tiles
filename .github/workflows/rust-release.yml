@@ -66,6 +66,8 @@ jobs:
     defaults:
       run:
         working-directory: rust
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,11 +82,11 @@ jobs:
       - name: Build
         env:
           GEOS_VERSION: 3.15.0
-        run: GEOS_LIB_DIR="$PWD/target/geos/lib" cargo build --release --locked --target ${{ matrix.target }}
+        run: GEOS_LIB_DIR="$PWD/target/geos/lib" cargo build --release --locked --target "$TARGET"
       - name: Test
-        run: target/${{ matrix.target }}/release/overture-tiles --version
+        run: target/"$TARGET"/release/overture-tiles --version
       - name: Package
-        run: tools/package.sh ${{ matrix.target }}
+        run: tools/package.sh "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: overture-tiles-${{ matrix.target }}
@@ -107,12 +109,13 @@ jobs:
         working-directory: rust
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+        run: rustup update stable --no-self-update && rustup default stable && rustup target add "$TARGET"
       - name: Build GEOS
         env:
           CMAKE_OSX_ARCHITECTURES: ${{ matrix.cmake-arch }}
@@ -120,12 +123,12 @@ jobs:
       - name: Build
         env:
           GEOS_VERSION: 3.15.0
-        run: GEOS_LIB_DIR="$PWD/target/geos/lib" cargo build --release --locked --target ${{ matrix.target }}
+        run: GEOS_LIB_DIR="$PWD/target/geos/lib" cargo build --release --locked --target "$TARGET"
       - name: Test
         if: matrix.target == 'aarch64-apple-darwin'
-        run: target/${{ matrix.target }}/release/overture-tiles --version
+        run: target/"$TARGET"/release/overture-tiles --version
       - name: Package
-        run: tools/package.sh ${{ matrix.target }}
+        run: tools/package.sh "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: overture-tiles-${{ matrix.target }}
@@ -203,6 +206,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
+          # the image job also uploads a Docker build record, which isn't a release asset
+          pattern: overture-tiles-*
           merge-multiple: true
       # A release created with GITHUB_TOKEN starts no workflows, so this doesn't trigger build-and-push.yml, which
       # publishes the Planetiler image on every published release.

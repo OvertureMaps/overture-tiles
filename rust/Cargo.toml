@@ -37,6 +37,8 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 debug = 1
+# a panic in a worker thread must end the build, not leave the other threads waiting for it
+panic = "abort"
 
 [profile.dev]
 opt-level = 1
