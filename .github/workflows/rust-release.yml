@@ -21,7 +21,7 @@ concurrency:
 jobs:
   version:
     name: Check version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
@@ -57,7 +57,7 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-latest
             image-digest: sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
           - target: aarch64-unknown-linux-gnu
             arch: aarch64
@@ -188,7 +188,7 @@ jobs:
     name: Publish binaries
     if: github.ref_type == 'tag'
     needs: [linux, macos, image]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: write # to create the release
     steps:
