@@ -3,9 +3,9 @@
 //! a minimum feature size.
 
 use crate::geom::encode::{GeomType, encode_fill, encode_geometry, unscale};
-use crate::geom::snap::{SnapStats, reverse, snap_and_fix_polygon};
+use crate::geom::snap::{SnapStats, repair_world_polygon, reverse, snap_and_fix_polygon};
 use crate::geom::tiled::{Extents, TiledGeometry};
-use crate::geom::{Coord, DpCache, JGeom, Seq, area_of_ring_signed, dp_simplify_geom, geos, length, scale_geom};
+use crate::geom::{Coord, DpCache, JGeom, Seq, area_of_ring_signed, dp_simplify_geom, length, scale_geom};
 
 pub const BUFFER_PIXELS: f64 = 4.0;
 /// Planetiler's defaults, in tile pixels, below and at the maximum rendering zoom: `simplify_tolerance`,
@@ -231,12 +231,9 @@ fn render_line_or_polygon(
             Ok(s) => s,
             Err(_) => {
                 stats.slice_retries += 1;
-                let mut fixed = match geos::buffer(&g, 0.0) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        stats.slice_failures += 1;
-                        return;
-                    }
+                let Some(mut fixed) = repair_world_polygon(&g) else {
+                    stats.slice_failures += 1;
+                    return;
                 };
                 let mut groups = Vec::new();
                 extract_groups(&mut fixed, min_size, &mut groups);

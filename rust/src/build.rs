@@ -1942,8 +1942,8 @@ fn metadata_json(
 }
 
 /// Debugging aid for Divisions polygons: writes the polygon that `snapAndFixPolygon` receives for one feature
-/// (by vector tile id) in tile `z/x/y` to `<out>.wkb`, our repaired result to `<out>.ours.wkb`, plus the input
-/// geometry and GEOS's `buffer(0)` of the piece.
+/// Writes the clipped, pre-snap polygon piece of one feature (by vector tile id) in tile `z/x/y` to
+/// `<out>.wkb`, our repaired result to `<out>.ours.wkb`, and the raw input geometry to `<out>.input.wkb`.
 pub fn debug_piece(data: &Path, theme: Theme, vt_id: u64, z: u8, x: i32, y: i32, out: &Path) -> Result<()> {
     let proj = Projection::default();
     for file in discover(data, theme.name())? {
@@ -1975,11 +1975,6 @@ pub fn debug_piece(data: &Path, theme: Theme, vt_id: u64, z: u8, x: i32, y: i32,
                 let mut buf = Vec::new();
                 crate::geom::to_wkb(&piece, &mut buf);
                 std::fs::write(out.with_extension("wkb"), &buf)?;
-                if let Ok(b) = crate::geom::geos::buffer(&piece, 0.0) {
-                    buf.clear();
-                    crate::geom::to_wkb(&b, &mut buf);
-                    std::fs::write(out.with_extension("geos-buffer0.wkb"), &buf)?;
-                }
                 let mut stats = crate::geom::snap::SnapStats::default();
                 let fixed = crate::geom::snap::snap_and_fix_polygon(piece, &mut stats);
                 eprintln!("feature {id} in {}: {stats:?}", file.path.display());

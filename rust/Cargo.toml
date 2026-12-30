@@ -12,7 +12,7 @@ bytes = "1"
 clap = { version = "4.6.7", features = ["derive"] }
 dashmap = "6.2.1"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib"] }
-geos-sys = { version = "2.0.10", features = ["v3_7_0", "v3_8_0", "v3_9_0", "v3_10_0", "v3_11_0", "v3_12_0"] }
+i_overlay = "9.5.0"
 libc = "0.2.191"
 libdeflate-sys = "1.26.1"
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
@@ -27,8 +27,7 @@ serde_json = "1"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 
-# GEOS and the other C and C++ code allocate with mimalloc too, instead of glibc's malloc: polygon repair makes
-# and frees many small objects on every thread.
+# Route C allocations (libdeflate, zlib, zstd) through mimalloc instead of glibc's malloc on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 libmimalloc-sys = { version = "0.1.49", features = ["override"] }
 

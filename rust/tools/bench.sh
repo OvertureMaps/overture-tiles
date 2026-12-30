@@ -95,9 +95,9 @@ imds() {
 # ---- tools and build ----
 if command -v dnf > /dev/null; then
   log "installing build tools"
-  dnf install -y -q bzip2 cmake gcc gcc-c++ git make patch tar gzip time sysstat > /dev/null
+  dnf install -y -q gcc make tar gzip time sysstat > /dev/null
 fi
-for cmd in docker curl cc c++ cmake make patch bzip2; do
+for cmd in docker curl cc; do
   command -v "$cmd" > /dev/null || { log "missing $cmd"; exit 1; }
 done
 [ -x /usr/bin/time ] || { log "missing GNU time (/usr/bin/time)"; exit 1; }
@@ -111,13 +111,8 @@ if [ ! -x "$cargo" ]; then
 fi
 export PATH="$CARGO_HOME/bin:$PATH"
 
-geos="$work/geos"
-if [ ! -f "$geos/lib/libgeos.a" ]; then
-  log "building patched GEOS"
-  JOBS="$(nproc)" "$src/tools/build-geos.sh" "$geos" > "$res/build-geos.log" 2>&1 || { tail -30 "$res/build-geos.log"; exit 1; }
-fi
 log "building overture-tiles"
-export GEOS_LIB_DIR="$geos/lib" GEOS_VERSION=3.15.0 CARGO_TARGET_DIR="$work/target"
+export CARGO_TARGET_DIR="$work/target"
 (cd "$src" && "$cargo" build --release --locked) > "$res/build.log" 2>&1 || { tail -30 "$res/build.log"; exit 1; }
 bin="$CARGO_TARGET_DIR/release/overture-tiles"
 

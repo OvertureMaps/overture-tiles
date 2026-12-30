@@ -35,3 +35,55 @@ pub fn from_mvt(mvt: &[u8], cfg: EncoderConfig) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::JGeom;
+    use crate::geom::encode::encode_geometry;
+    use crate::geom::snap::{SnapStats, reverse, snap_and_fix_polygon};
+    use crate::javautil::put_varint;
+    use crate::mvt::LayerBuilder;
+
+    #[test]
+    fn repaired_polygons_encode_to_mvt_and_mlt() {
+        let bowtie = JGeom::Polygon(vec![vec![[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]]);
+        let pinched_with_hole = JGeom::Polygon(vec![vec![
+            [20.0, 0.0],
+            [25.0, 0.0],
+            [23.0, 2.0],
+            [23.0, 6.0],
+            [27.0, 6.0],
+            [27.0, 2.0],
+            [25.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 10.0],
+            [20.0, 10.0],
+            [20.0, 0.0],
+        ]]);
+
+        let mut st = SnapStats::default();
+        let mut lb = LayerBuilder::default();
+        let key_names = vec!["class".to_string()];
+        let val_bytes = b"\x0a\x04land";
+
+        for (id, g) in [(10u64, bowtie), (20u64, pinched_with_hole)] {
+            let fixed = reverse(snap_and_fix_polygon(g, &mut st).unwrap());
+            let (gt, cmds) = encode_geometry(&fixed, 0);
+            let mut packed = Vec::new();
+            for c in cmds {
+                put_varint(&mut packed, c as u64);
+            }
+            lb.add_feature(id, std::iter::once((0u16, val_bytes.as_slice())), gt as u8, &packed);
+        }
+
+        let mut mvt = Vec::new();
+        lb.finish("land", &key_names, &mut mvt);
+        let layers = mlt_core::mvt::mvt_to_tile_layers(&mvt).unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].features().len(), 2);
+
+        let mlt = from_mvt(&mvt, config()).unwrap();
+        assert!(!mlt.is_empty());
+    }
+}

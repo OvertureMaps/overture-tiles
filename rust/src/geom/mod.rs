@@ -1,7 +1,6 @@
 //! Geometry primitives ported from Planetiler/JTS with identical floating point operation order.
 
 pub mod encode;
-pub mod geos;
 pub mod snap;
 pub mod tiled;
 pub mod valid;

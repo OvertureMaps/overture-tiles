@@ -47,7 +47,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: version
     runs-on: ${{ matrix.runner }}
-    # manylinux images build against glibc 2.28 and link libstdc++ so that the binary needs only GLIBCXX 3.4.25
+    # manylinux images build against glibc 2.28 so the binary runs on older Linux distributions
     container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}@${{ matrix.image-digest }}
     permissions:
       contents: read
@@ -72,17 +72,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install tools
+      - name: Install Rust
         run: |
-          dnf install -y -q bzip2 cmake patch
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Build GEOS
-        run: tools/build-geos.sh "$PWD/target/geos"
       - name: Build
-        env:
-          GEOS_VERSION: 3.15.0
-        run: GEOS_LIB_DIR="$PWD/target/geos/lib" cargo build --release --locked --target "$TARGET"
+        run: cargo build --release --locked --target "$TARGET"
       - name: Test
         run: target/"$TARGET"/release/overture-tiles --version
       - name: Package
@@ -101,9 +96,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { target: aarch64-apple-darwin, cmake-arch: arm64 }
-          - { target: x86_64-apple-darwin, cmake-arch: x86_64 }
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
     defaults:
       run:
         working-directory: rust
@@ -116,14 +111,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable && rustup target add "$TARGET"
-      - name: Build GEOS
-        env:
-          CMAKE_OSX_ARCHITECTURES: ${{ matrix.cmake-arch }}
-        run: tools/build-geos.sh "$PWD/target/geos"
       - name: Build
-        env:
-          GEOS_VERSION: 3.15.0
-        run: GEOS_LIB_DIR="$PWD/target/geos/lib" cargo build --release --locked --target "$TARGET"
+        run: cargo build --release --locked --target "$TARGET"
       - name: Test
         if: matrix.target == 'aarch64-apple-darwin'
         run: target/"$TARGET"/release/overture-tiles --version

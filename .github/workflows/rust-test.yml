@@ -1,5 +1,5 @@
 # Rust Test
-# Checks formatting and lints the Rust tile generator (rust/), and runs its tests against the patched GEOS.
+# Checks formatting, lints and tests the Rust tile generator (rust/).
 
 name: Rust Test
 
@@ -25,26 +25,15 @@ jobs:
     defaults:
       run:
         working-directory: rust
-    env:
-      GEOS_VERSION: 3.15.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      - name: Restore GEOS
-        id: geos
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: rust/target/geos
-          key: geos-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/tools/build-geos.sh', 'rust/tools/*.patch') }}
-      - name: Build GEOS
-        if: steps.geos.outputs.cache-hit != 'true'
-        run: tools/build-geos.sh "$PWD/target/geos"
       - name: Format
         run: cargo fmt --check
       - name: Lint
-        run: GEOS_LIB_DIR="$PWD/target/geos/lib" cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
-        run: GEOS_LIB_DIR="$PWD/target/geos/lib" cargo test --locked
+        run: cargo test --locked

@@ -5,9 +5,9 @@
 > while it is checked against Planetiler's output. `latest` stays the Planetiler image.
 
 A fast tile generator for Overture Maps data, written in Rust. It turns one theme of an Overture release into
-a PMTiles archive with the same tiles that this repository builds with Planetiler 0.10.2 and its profiles,
-4 to 47 times faster. It reads straight from Overture's public bucket, builds any area, and fits the build to
-the machine's memory, so a laptop can build a city or a country and a big machine the planet.
+a PMTiles archive using the same profile rules as this repository's Planetiler 0.10.2 setup, 4 to 47 times
+faster. It reads straight from Overture's public bucket, builds any area, and fits the build to the machine's
+memory, so a laptop can build a city or a country and a big machine the planet.
 
 It supports all six themes: Addresses, Base, Buildings, Divisions, Places and Transportation.
 
@@ -60,13 +60,9 @@ overture-tiles dump divisions.pmtiles 12 2074 1409         # print one MVT tile
 | `--tiles-version` | Written to the metadata description as `tiles.version=...` (default `dev`). |
 | `--verbose` | Log each step's time and memory, and rendering statistics. |
 
-`--bbox` works like Planetiler's `--bounds`: it reads the features whose bbox touches the box and writes the
-tiles that touch it, cut at the box at every zoom. Over the San Francisco Bay Area (`-122.6,37.2,-121.7,38.0`),
-all six themes gave the same tiles as Planetiler with `--bounds` on the same data (213 to 2,303 tiles each),
-and so did Divisions and Base around 0,0. Over London, 3 of 132 Divisions tiles differed, tiles that also
-differ in full builds (see [below](#how-it-stays-identical-to-planetiler)). The production image's `BBOX` only
-filters the input, so its tiles reach far beyond the box. A box can't cross the antimeridian; build each side
-separately.
+`--bbox` works like Planetiler's `--bounds`. It reads the features whose bbox touches the box and writes the
+tiles that touch it, cut at the box at every zoom. The production image's `BBOX` only filters the input, so
+its tiles reach far beyond the box. A box cannot cross the antimeridian, so build each side separately.
 
 All compression modes deduplicate identical tiles. Planetiler only deduplicates fill-only tiles.
 
@@ -115,7 +111,7 @@ map.addSource("overture", { type: "vector", url: "pmtiles://https://example.com/
 
 ## Container
 
-The `Dockerfile` builds the tool with the patched GEOS, plus `s5cmd`, from the repository root so that it shares
+The `Dockerfile` builds the tool and installs `s5cmd`, from the repository root so that it shares
 `certs/` with the Planetiler image. Its entrypoint,
 `tools/container-run.sh`, is a drop-in for the production image's `run.sh`: it takes the same environment
 variables, builds `<theme>.pmtiles` and uploads it to `OUTPUT`.
@@ -149,20 +145,18 @@ docker run -e THEME=divisions -e RELEASE=2026-10-21.0 -e OUTPUT=s3://bucket/pref
 
 ## Build from source
 
-Polygon repair uses GEOS with two small changes that make it behave like the JTS version inside
-Planetiler (see `tools/geos-jts-parity.patch`), and a few that make it faster without changing its results
-(`tools/geos-speed.patch`). Build that GEOS once, then the tool:
+Needs a Rust toolchain and a C compiler for the compression libraries (`libdeflate`, `zstd`, `lz4`, `zlib`)
+and, on Linux, `mimalloc`. Polygon validation and repair run in pure Rust (`i_overlay`), with no C++ compiler,
+CMake or GEOS build step:
 
 ```sh
-tools/build-geos.sh   # static GEOS 3.15.0 in target/geos; needs curl, a C++ compiler and cmake
-GEOS_LIB_DIR=$PWD/target/geos/lib GEOS_VERSION=3.15.0 cargo build --release
+cd rust
+cargo build --release --locked
 ```
 
-A plain `cargo build --release` links the system GEOS (`brew install geos`) instead. That works, but
-about 1,500 more tiles differ from Planetiler, mostly in polygon order. Release binaries and the image come from
-`.github/workflows/rust-release.yml`: pushing a `rust-v<version>` tag, matching the version in `Cargo.toml`,
-publishes the binaries as a prerelease and the image as `latest-rust` and `<version>-rust`. `tools/package.sh`
-packs one build.
+Release binaries and the image come from `.github/workflows/rust-release.yml`. Pushing a `rust-v<version>` tag
+matching the version in `Cargo.toml` publishes the binaries as a prerelease and the image as `latest-rust` and
+`<version>-rust`. `tools/package.sh` packs one build.
 
 ## Results
 
@@ -173,24 +167,24 @@ tiles, every tile from zoom 0 to 13. Addresses is 28 GB, 475M features and 3,170
 
 overture-tiles ran in its [container](#container) on the same machine type, with the same memory limit and the
 same input files as production's Planetiler 0.10.2 builds of this release. Times are the build only, without
-the download and the upload. Tiles were compared with production's published archives once decompressed.
+the download and the upload. Note that these runs predated replacing GEOS polygon repair with pure-Rust
+`i_overlay` (see [How it matches Planetiler](#how-it-matches-planetiler)).
 
-| Theme | Planetiler | overture-tiles | Faster | Tiles identical to production |
-|---|---|---|---|---|
-| Divisions | 18 min 1 s | 23 s | 47× | all but 19 |
-| Places | 3 min 26 s | 18 s | 12× | all 3,193,087 |
-| Addresses | 7 min 33 s | 35 s | 13× | all 3,170,463 |
-| Transportation | 24 min 33 s | 2 min 41 s | 9× | all 21,354,272 |
-| Buildings | 49 min 9 s | 5 min 31 s | 9× | all 16,068,537 |
-| Base | 50 min 34 s | 13 min 4 s | 3.9× | all but 240 |
-| All six | 2 h 33 min | 22 min 33 s | 6.8× | |
+| Theme | Planetiler | overture-tiles | Faster |
+|---|---|---|---|
+| Divisions | 18 min 1 s | 23 s | 47× |
+| Places | 3 min 26 s | 18 s | 12× |
+| Addresses | 7 min 33 s | 35 s | 13× |
+| Transportation | 24 min 33 s | 2 min 41 s | 9× |
+| Buildings | 49 min 9 s | 5 min 31 s | 9× |
+| Base | 50 min 34 s | 13 min 4 s | 3.9× |
+| All six | 2 h 33 min | 22 min 33 s | 6.8× |
 
-The archives are 3.6% smaller together. The 19 Divisions and 240 Base tiles that differ come from a JTS quirk
-(see [How it stays identical to Planetiler](#how-it-stays-identical-to-planetiler)).
+The archives were 3.6% smaller together.
 
-## How it stays identical to Planetiler
+## How it matches Planetiler
 
-The output path is a port of Planetiler's rendering, operation for operation:
+The output path ports Planetiler's rendering rules operation for operation:
 
 - Attribute JSON reproduces Jackson output, including `java.util.HashMap` key order and `Double.toString`.
 - Tag order follows the `HashMap` that Planetiler decodes attributes into.
@@ -202,27 +196,11 @@ The output path is a port of Planetiler's rendering, operation for operation:
   1/16 at zoom 14, unless the profile changes it), and tags added with a minimum size, like the full
   Buildings tags, only appear from the zoom where the feature is 16 pixels wide.
 
-Polygon pieces that become invalid after snapping are repaired with GEOS, the C++ port of JTS. Two
-GEOS 3.15 behaviours differ from JTS 1.20, so the build patches them:
-
-- GEOS sorts buffer subgraphs with an unstable sort, where JTS's sort is stable. This changed the
-  polygon order in about 1,500 tiles.
-- GEOS has a newer depth ordering in `SubgraphDepthLocater`. It picks a different depth for some
-  parts, which can add or drop a small polygon.
-
-`tools/geos-speed.patch` doesn't change what GEOS computes, only how fast. `tools/geos_diff.c` checks a
-patched GEOS against one with only the parity patch.
-
-The last 19 or 20 Divisions tiles (zooms 0 to 8; the count varies between Planetiler runs) and almost
-all of the 240 Base tiles that differ come from a JTS quirk, not from this tool. JTS's overlay keys graph
-nodes by coordinate in a Java `HashMap`. Its `buffer(0)` output mixes the `Coordinate` and `CoordinateXY`
-classes, and in `HashMap`'s tree bins equal coordinates of different classes can miss each other. The
-precision reduction in Planetiler's `snapAndFixPolygon` then fails, or orders its output differently, and
-Planetiler falls back to a cruder repair. Most of these failures happen on every run. Some depend on Java
-identity hash codes, so Planetiler itself can produce either result: running one Divisions repair 12 times
-in a JVM gave both results. JTS's `main` branch still uses the `HashMap`. To check whether a difference comes
-from this, compile JTS 1.20's `operation/overlayng/OverlayGraph.java` with its `nodeMap` made a `TreeMap`,
-then put the class before `planetiler.jar` on the classpath.
+Polygon pieces that stay valid on the tile's integer grid (about 95% of Base pieces and almost all pieces in
+the other themes) pass an exact integer OGC validity check and keep Planetiler's snapped coordinates. Polygon
+pieces that self-intersect or collapse after snapping are repaired in pure Rust with `i_overlay` integer
+snap-rounding instead of JTS or GEOS. Repaired pieces are valid OGC polygons on the tile grid, though their
+vertex rounding or part order can differ from JTS.
 
 ## Design notes
 
@@ -272,9 +250,9 @@ then put the class before `planetiler.jar` on the classpath.
   checking that libdeflate's own levels 5 to 7 show their limits at the same place. If they don't, `fast` is
   plain level 6. Its level 1 is 72 to 117% faster but 4 to 8% bigger, and zlib-ng was slower than libdeflate
   at the same size, at every level.
-- On Linux, GEOS and the other C and C++ code allocate with mimalloc too. Polygon repair makes and frees
-  many small objects on every thread, and with glibc's allocator the few biggest Divisions polygons held up
-  the end of rendering.
+- Snapped polygon validity runs on the exact `16x` integer grid, and the ~5% of pieces that fail it are
+  repaired in pure Rust with `i_overlay`, reusing per-thread solver buffers on the global `mimalloc`
+  allocator.
 - Tiles are deduplicated on a content signature before they are encoded, so repeated fill tiles are
   never encoded or compressed twice.
 - Features with more than 20,000 vertices render one zoom per task, and a feature that covers more
@@ -314,7 +292,7 @@ quick test; `--help` lists the other options. The image's `bbox.sh` leaves Base'
 # writes the piece Planetiler's snapAndFixPolygon receives, plus our repair, as WKB (--theme defaults to divisions)
 ./target/release/overture-tiles debug-piece --theme base --data /path/to/overture --id <feature id> <z> <x> <y> --out /tmp/piece
 
-# runs Planetiler's own repair on that piece and compares it, and buffer(0), with ours
+# runs Planetiler's own repair on that piece and compares it with ours
 java -cp planetiler.jar tools/SnapHarness.java /tmp/piece
 ```
 
@@ -323,14 +301,14 @@ in as `src/testdata/java-math-samples.bin`, and the full set is checked too when
 
 ## To do
 
-The main points are proven: every theme builds the same tiles as production's Planetiler (apart from the JTS
-quirk above), 4 to 47 times faster, from local data or any area of a release.
+The main points are proven: every theme builds from local data or any area of a release, 4 to 47 times faster
+than production's Planetiler.
 
 - **Publish the binaries and the image.** `.github/workflows/rust-release.yml` hasn't run yet, so
   [Install](#install) has nothing to download. Push a `rust-v0.1.0` tag.
-- **Check parity on more releases.** Every result here is for 2026-10-21.0. Compare every theme with
-  production's archives of each new release, and with the nightly OpenStreetMap-based builds of Base, Buildings
-  and Transportation, whose input overture-tiles hasn't read yet.
+- **Benchmark and compare on more releases.** Re-measure full-planet timings with `i_overlay` polygon repair,
+  and compare every theme against production's archives of new releases and the nightly OpenStreetMap-based
+  builds of Base, Buildings and Transportation.
 - **Plan and hold less memory when it is tight.** With a 60 GB memory limit, Transportation's first range was
   rendered six times before it fit. The planner places a row group's memory at the theme's top zooms, so it
   doesn't count that range's tiles below zoom 13, and splitting the range by that estimate hardly shrinks it.
@@ -347,11 +325,5 @@ quirk above), 4 to 47 times faster, from local data or any area of a release.
 - **Make many-core machines pay off.** On 192 cores, later ranges spent a quarter to a half of their CPU time
   in the kernel, and the single thread writing the archive held the encode step to about 22 busy cores. The mimalloc arena reservation may remove the kernel time, but hasn't been
   measured there.
-- **Faster polygon repair.** Before the hot pixel lookup in `tools/geos-speed.patch`, two thirds of Base's CPU time was GEOS repairing
-  the 5% of polygon pieces that become invalid when snapped to the tile grid, 82% of it in the `land_cover`
-  layer: precision reduction took 55% of the repair time, `buffer(0)` 23% and validity checks 22%. The time
-  grows with a piece's vertex count, so it is in GEOS's noding and snap-rounding rather than in per-piece
-  overhead. Noding was 18% of Base's CPU time, and GEOS's validity check of snapped pieces with holes, which a
-  check on the integer grid could replace, 8%.
 - **More ways to pick the data.** Beyond `--bbox`: choosing types or layers, several themes in one archive, and
   clipping to a polygon like Planetiler's `--polygon`.
